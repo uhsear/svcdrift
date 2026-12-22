@@ -30,6 +30,12 @@ alpha or adds float noise is not drift. A moved class break, a lost class or
 a class drawn in another colour is a break. --schema-only leaves all of it
 out, which is how version 1.0 compared.
 
+A definition can match while the rows do not. A layer filter that changed is a
+break, and --counts compares how many rows each side returns. --all-layers
+repeats the comparison for every layer of two services, or of every service in
+two services directories, which is what a rebuilt or migrated site needs: a
+layer that is missing is on no list of the layers that differ.
+
 It is read-only. Nothing it does changes a service, and the only thing it
 writes is a snapshot file, which needs --apply.
 
@@ -41,6 +47,8 @@ writes is a snapshot file, which needs --apply.
     python svcdrift.py --service .../FeatureServer/0 --probe
     python svcdrift.py --service .../FeatureServer/0 --source baseline.json --schema-only
     python svcdrift.py --service .../FeatureServer/0 --out baseline.json --apply
+    python svcdrift.py --service .../FeatureServer/0 --source .../Other/FeatureServer/0 --counts
+    python svcdrift.py --service NEW/rest/services --source OLD/rest/services --all-layers --counts
 
 Exit codes: 0 no breaking difference, 1 a breaking difference (or any
 difference under --strict), 2 a side could not be read, 64 usage error.
@@ -66,7 +74,7 @@ import urllib.request
 # CONFIGURATION. Deliberately not constants at the call site.
 # =============================================================================
 
-VERSION = "1.1"
+VERSION = "1.2"
 
 # Seconds before a request to a service is abandoned. A layer definition is a
 # small document, but an Enterprise server under a cache rebuild can take most
@@ -181,6 +189,10 @@ ARCPY_GEOMETRY = {
     "POLYGON": "esriGeometryPolygon",
     "MULTIPATCH": "esriGeometryMultiPatch",
 }
+
+# The services --all-layers opens layer by layer. Any other type, such as an
+# image or geoprocessing service, is only checked for being there.
+LAYERED = ("/MapServer", "/FeatureServer")
 
 # Layer properties compared straight, with the severity a change carries.
 # geometryType and spatialReference break every client that draws the layer.
@@ -485,6 +497,11 @@ def normalize_layer(raw, label="", symbology=True):
         out["subtypes"] = subtype_key(raw)
     if not symbology:
         return out
+    if "definitionExpression" in raw or "viewDefinitionQuery" in raw:
+        # Reported empty is a side with no filter. Not reported is no answer.
+        out["filter"] = " ".join(("%s" % (raw.get("definitionExpression")
+                                          or raw.get("viewDefinitionQuery")
+                                          or "")).split())
     if raw.get("drawingInfo") is not None:
         out["drawingInfo"] = drawing_key(raw["drawingInfo"])
     scales = scale_range(raw)
@@ -735,7 +752,118 @@ def diff_layers(left, right, symbology=True):
     out = diff_fields(left, right) + diff_layer_properties(left, right)
     if symbology:
         out.extend(diff_symbology(left, right))
+        if comparable(left, right, "filter") \
+                and left["filter"] != right["filter"]:
+            out.append(Difference(
+                "FILTER_CHANGED", BREAK, "definitionExpression",
+                "%s in the source, %s in the service, so the two return "
+                "different rows" % (left["filter"] or "no filter",
+                                    right["filter"] or "no filter")))
     return sort_differences(out)
+
+
+def diff_count(left, right, tolerance=0.0):
+    """[] or one break when the row counts differ by more than tolerance.
+
+    tolerance is a percentage of the source count.
+    """
+    if abs(left - right) <= left * tolerance / 100.0:
+        return []
+    return [Difference("COUNT_CHANGED", BREAK, "rows",
+                       "%d in the source, %d in the service" % (left, right))]
+
+
+# One layer, or one service, of a sweep. error is why it could not be compared.
+Unit = collections.namedtuple("Unit", ("name", "diffs", "error"))
+
+
+def pair_layers(left, right):
+    """Pair two {layer id: name} maps. Returns (ids on both sides, differences).
+
+    Clients bind to an id. So a layer that moved to another id is a break even
+    though the service still has it: a request for the old id reads another
+    layer, and nothing reports an error.
+    """
+    diffs = []
+    for number in sorted(left):
+        name = left[number]
+        if right.get(number) == name:
+            continue
+        elsewhere = [i for i in sorted(right)
+                     if right[i] == name and left.get(i) != name]
+        target = "layer %d" % number
+        if elsewhere:
+            diffs.append(Difference(
+                "LAYER_MOVED", BREAK, target,
+                "%s is layer %d in the service" % (name, elsewhere[0])))
+        elif number not in right:
+            diffs.append(Difference(
+                "LAYER_REMOVED", BREAK, target,
+                "%s in the source, absent from the service" % name))
+        else:
+            diffs.append(Difference(
+                "LAYER_RENAMED", WARNING, target,
+                "%s in the source, %s in the service" % (name, right[number])))
+    for number in sorted(set(right) - set(left)):
+        if right[number] not in left.values():
+            diffs.append(Difference(
+                "LAYER_ADDED", WARNING, "layer %d" % number,
+                "%s in the service, absent from the source" % right[number]))
+    return sorted(set(left) & set(right)), sort_differences(diffs)
+
+
+def sweep_exit_code(units, strict=False):
+    """1 when a unit has a difference that fails, 2 when one was not compared."""
+    if any(exit_code(u.diffs, strict) for u in units):
+        return 1
+    return 2 if not units or any(u.error for u in units) else 0
+
+
+def describe_sweep(units, source_label, service_label, strict=False):
+    """The report of an --all-layers run. A unit with no difference is counted."""
+    lines = ["svcdrift: source -> service, all layers",
+             "  source:  %s" % source_label, "  service: %s" % service_label,
+             "-" * 68]
+    for unit in units:
+        if not unit.diffs and not unit.error:
+            continue
+        lines.append(unit.name)
+        if unit.error:
+            lines.append("  NOT COMPARED: %s" % unit.error)
+        for diff in unit.diffs:
+            lines.append("  %-8s %-24s %-18s %s" % (
+                diff.severity, diff.kind, diff.target, diff.detail))
+    every = [d for u in units for d in u.diffs]
+    breaks, warnings = counts(every)
+    failed = sum(1 for u in units if u.error)
+    lines.append("-" * 68)
+    lines.append("%d service(s) and layer(s) compared, %d with no difference, "
+                 "%d not compared" % (
+                     len(units) - failed,
+                     sum(1 for u in units if not u.diffs and not u.error),
+                     failed))
+    lines.append("%d break(s), %d warning(s)%s"
+                 % (breaks, warnings,
+                    ", and --strict makes a warning fail" if strict else ""))
+    lines.append("VERDICT: %s" % (
+        "INCOMPLETE" if sweep_exit_code(units, strict) == 2
+        else verdict(every)))
+    return lines
+
+
+def sweep_report(units, source_label, service_label, strict=False):
+    """The same report as a document, for --json."""
+    every = [d for u in units for d in u.diffs]
+    breaks, warnings = counts(every)
+    code = sweep_exit_code(units, strict)
+    return {"svcdrift": VERSION, "source": source_label,
+            "service": service_label, "strict": bool(strict),
+            "breaks": breaks, "warnings": warnings,
+            "verdict": "INCOMPLETE" if code == 2 else verdict(every),
+            "exitCode": code,
+            "compared": [{"name": u.name, "error": u.error,
+                          "differences": [dict(d._asdict()) for d in u.diffs]}
+                         for u in units]}
 
 
 # ------------------------------------------------------------ symbology core
@@ -1897,6 +2025,168 @@ def query_one(url, token=None, timeout=HTTP_TIMEOUT, count=1):
     return features
 
 
+def read_count(url, token=None, timeout=HTTP_TIMEOUT):
+    """How many rows the layer says it returns."""
+    payload = fetch_json(clean_url(url) + "/query",
+                         {"where": "1=1", "returnCountOnly": "true"},
+                         token, timeout)
+    count = payload.get("count") if isinstance(payload, dict) else None
+    if not isinstance(count, int) or isinstance(count, bool):
+        raise RuntimeError("%s/query returned no count" % url)
+    return count
+
+
+def source_count(spec, kind, token=None, timeout=HTTP_TIMEOUT):
+    """The row count of whichever kind of source --source named."""
+    if kind == "service":
+        return read_count(spec, token, timeout)
+    if kind == "dataset":
+        arcpy = sys.modules["arcpy"]  # read_dataset imported it
+        return int(arcpy.management.GetCount(spec).getOutput(0))
+    with open(spec, "r", encoding="utf-8") as handle:
+        count = json.load(handle).get("count")
+    if not isinstance(count, int) or isinstance(count, bool):
+        raise RuntimeError("%s holds no row count. Write it again with "
+                           "--counts --out" % spec)
+    return count
+
+
+def list_layers(url, token=None, timeout=HTTP_TIMEOUT):
+    """{layer id: name} of every layer and table a service root lists."""
+    payload = fetch_json(url, {}, token, timeout)
+    found = {}
+    lists = [payload.get(k) for k in ("layers", "tables")] \
+        if isinstance(payload, dict) else []
+    if not any(isinstance(entries, list) for entries in lists):
+        raise RuntimeError("%s lists no layers, so it is not a map or feature "
+                           "service" % url)
+    for entry in [e for entries in lists for e in entries or ()]:
+        entry = as_object(entry, "a layer in the service root")
+        if not isinstance(entry.get("id"), int):
+            raise RuntimeError("%s lists a layer with no id" % url)
+        found[entry["id"]] = "%s" % (entry.get("name") or "")
+    return found
+
+
+def list_site(base, token=None, timeout=HTTP_TIMEOUT):
+    """The services under a services directory url, or under one folder of it.
+
+    Returns ({"Folder/Name/Type": url}, {folder: error}). A folder that cannot
+    be read is not a folder with nothing in it.
+    """
+    services, unread = {}, {}
+    root = clean_url(base)
+    pending = [""]
+    while pending:
+        folder = pending.pop(0)
+        url = root + ("/" + urllib.parse.quote(folder) if folder else "")
+        try:
+            payload = fetch_json(url, {}, token, timeout)
+            entries = payload.get("services") \
+                if isinstance(payload, dict) else None
+            if not isinstance(entries, list):
+                raise RuntimeError("%s lists no services" % url)
+        except RuntimeError as exc:
+            if not folder:
+                raise
+            unread[folder] = "%s" % exc
+            continue
+        if not folder:
+            pending.extend("%s" % f for f in payload.get("folders") or ())
+        for entry in entries:
+            entry = as_object(entry, "a service in the directory")
+            # The name of a service in a folder is Folder/Name.
+            name = ("%s" % entry.get("name")).split("/")[-1]
+            tail = "%s/%s" % (name, entry.get("type"))
+            services["%s/%s" % (folder, tail) if folder else tail] = \
+                url + "/" + urllib.parse.quote(tail)
+    return services, unread
+
+
+def compare_layer(source, service, number, options):
+    """The differences of one layer id between two service urls."""
+    left, right = ["%s/%d" % (url, number) for url in (source, service)]
+    pair = []
+    for url, token in ((left, options["source_token"]),
+                       (right, options["token"])):
+        raw = fetch_json(url, {}, token, options["timeout"])
+        if not isinstance(raw, dict) or raw.get("id") != number:
+            raise RuntimeError("%s did not describe layer %d" % (url, number))
+        pair.append(raw)
+    kinds = ["%s" % (raw.get("type") or "") for raw in pair]
+    if kinds[0] != kinds[1]:
+        return [Difference("LAYER_TYPE_CHANGED", BREAK, "type",
+                           "%s in the source, %s in the service"
+                           % (kinds[0] or "none", kinds[1] or "none"))]
+    if pair[0].get("fields") is None and pair[1].get("fields") is None:
+        # A group layer or a raster layer. It has no schema and no rows.
+        return []
+    layers = [normalize_layer(require_fields(raw, url), url,
+                              options["symbology"])
+              for raw, url in zip(pair, (left, right))]
+    diffs = diff_layers(layers[0], layers[1], options["symbology"])
+    if options["counts"]:
+        diffs.extend(diff_count(
+            read_count(left, options["source_token"], options["timeout"]),
+            read_count(right, options["token"], options["timeout"]),
+            options["tolerance"]))
+    if options["probe"]:
+        diffs.extend(probe_fields(layers[1], query_one(
+            right, options["token"], options["timeout"])))
+    return sort_differences(diffs)
+
+
+def sweep_service(name, source, service, options):
+    """Every layer of one service against its twin, as a list of Units.
+
+    A layer that cannot be read is a Unit with an error, and the sweep goes on:
+    the first broken layer must not hide the ones after it.
+    """
+    try:
+        shared, diffs = pair_layers(
+            list_layers(source, options["source_token"], options["timeout"]),
+            list_layers(service, options["token"], options["timeout"]))
+    except (RuntimeError, ValueError) as exc:
+        return [Unit(name, [], "%s" % exc)]
+    units = [Unit(name, diffs, None)]
+    for number in shared:
+        label = "%s/%d" % (name, number)
+        try:
+            units.append(Unit(label, compare_layer(source, service, number,
+                                                   options), None))
+        except (RuntimeError, ValueError) as exc:
+            units.append(Unit(label, [], "%s" % exc))
+    return units
+
+
+def sweep_site(source, service, options):
+    """Every service of one services directory against another, as Units."""
+    left, left_unread = list_site(source, options["source_token"],
+                                  options["timeout"])
+    right, right_unread = list_site(service, options["token"],
+                                    options["timeout"])
+    units = []
+    unread = dict(right_unread, **left_unread)
+    for folder in sorted(unread):
+        units.append(Unit(folder, [], unread[folder]))
+    for name in sorted(set(left) | set(right)):
+        if name.rpartition("/")[0].rpartition("/")[0] in unread:
+            continue
+        if name not in right:
+            units.append(Unit(name, [Difference(
+                "SERVICE_REMOVED", BREAK, "service",
+                "in the source, absent from the service side")], None))
+        elif name not in left:
+            units.append(Unit(name, [Difference(
+                "SERVICE_ADDED", WARNING, "service",
+                "on the service side, absent from the source")], None))
+        elif name.endswith(LAYERED):
+            units.extend(sweep_service(name, left[name], right[name], options))
+        else:
+            units.append(Unit(name, [], None))
+    return units
+
+
 def read_snapshot(path):
     """A layer definition out of a file, saved by this tool or by hand."""
     try:
@@ -1911,12 +2201,15 @@ def read_snapshot(path):
     return require_fields(payload, path)
 
 
-def snapshot_document(layer, url, when=None):
+def snapshot_document(layer, url, when=None, count=None):
     """What --out writes. The url is stored with any token taken off it."""
     stamp = when or datetime.datetime.now(
         datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    return {"svcdrift": VERSION, "read": stamp,
-            "url": redact(("%s" % url).split("?", 1)[0]), "layer": layer}
+    out = {"svcdrift": VERSION, "read": stamp,
+           "url": redact(("%s" % url).split("?", 1)[0]), "layer": layer}
+    if count is not None:
+        out["count"] = count
+    return out
 
 
 def write_snapshot(document, path):
@@ -5230,6 +5523,8 @@ def self_test():
     check(SOURCE_TOKEN_ENV == "SVCDRIFT_SOURCE_TOKEN",
           "the source token environment variable is SVCDRIFT_SOURCE_TOKEN")
 
+    _sweep_assertions(check, fails, captured)
+
     # ---- the harness itself, which is the thing every other line trusts
     def probe():
         check(False, "a false check must be recorded as a failure")
@@ -5280,6 +5575,326 @@ def self_test():
     for line in summary_lines(passed[0] + len(failed), failed):
         print(line)
     return 1 if failed else 0
+
+
+def _sweep_assertions(check, fails, captured):
+    """Filters, counts and --all-layers, against two stub sites on loopback."""
+    import copy
+    import http.server
+    import shutil
+    import tempfile
+    import threading
+    import types
+
+    def layer(number, name, **extra):
+        return dict({"id": number, "name": name, "type": "Feature Layer",
+                     "geometryType": "esriGeometryPoint",
+                     "definitionExpression": "",
+                     "fields": [{"name": "OBJECTID",
+                                 "type": "esriFieldTypeOID"}]}, **extra)
+
+    group = {"id": 2, "name": "All", "type": "Group Layer", "fields": None}
+    pristine = {
+        "": {"folders": ["Water Works"], "services": [
+            {"name": "Base", "type": "MapServer"},
+            {"name": "Print", "type": "GPServer"}]},
+        "Water Works": {"services": [
+            {"name": "Water Works/Mains", "type": "FeatureServer"}]},
+        "Base/MapServer": {
+            "layers": [{"id": 0, "name": "Parcels"}, {"id": 1, "name": "Roads"},
+                       {"id": 2, "name": "All"}],
+            "tables": [{"id": 3, "name": "Log"}]},
+        "Base/MapServer/0": layer(0, "Parcels"),
+        "Base/MapServer/1": layer(1, "Roads"),
+        "Base/MapServer/2": group,
+        "Base/MapServer/3": layer(3, "Log"),
+        "Water Works/Mains/FeatureServer": {
+            "layers": [{"id": 0, "name": "Mains"}]},
+        "Water Works/Mains/FeatureServer/0": layer(0, "Mains"),
+    }
+    sides = [{}, {}]
+    rows = [{}, {}]
+
+    def stub(side):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                path, _, query = self.path.partition("?")
+                path = urllib.parse.unquote(path)[len("/rest/services"):]
+                path = path.strip("/")
+                if path.endswith("/query"):
+                    path = path[:-len("/query")]
+                    doc = ({"count": rows[side].get(path, 100)}
+                           if "returnCountOnly" in query else
+                           {"features": [{"attributes": {"OBJECTID": 1}}]})
+                else:
+                    doc = sides[side].get(path, {"error": {
+                        "code": 404, "message": "not found"}})
+                body = json.dumps(doc).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Length", "%d" % len(body))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever,
+                                  kwargs={"poll_interval": 0.02})
+        thread.daemon = True
+        thread.start()
+        return server
+
+    servers = [stub(0), stub(1)]
+    old, new = ["http://127.0.0.1:%d/rest/services" % s.server_address[1]
+                for s in servers]
+
+    def run(*argv):
+        noise, sys.stderr = sys.stderr, io.StringIO()
+        try:
+            code, text = captured(lambda: main(list(argv)))
+            return code, text + sys.stderr.getvalue()
+        finally:
+            sys.stderr = noise
+
+    def sweep(change=None, *extra, **kw):
+        """Reset both sites, let change(service side) break one, then sweep."""
+        for side in (0, 1):
+            sides[side].clear()
+            sides[side].update(copy.deepcopy(pristine))
+            rows[side].clear()
+        if change:
+            change(sides[1])
+        tail = kw.get("tail", "")
+        return run("--source", old + tail, "--service", new + tail,
+                   "--all-layers", *extra)
+
+    kept = dict((name, os.environ.pop(name, None))
+                for name in (TOKEN_ENV, SOURCE_TOKEN_ENV))
+    try:
+        # ---- one layer: its filter and its rows
+        one = ["--source", old + "/Base/MapServer/0",
+               "--service", new + "/Base/MapServer/0"]
+        sweep()
+        check(run(*one)[0] == 0, "two equal layers match")
+        sides[1]["Base/MapServer/0"]["definitionExpression"] = "STATUS = 1"
+        code, text = run(*one)
+        check(code == 1 and "FILTER_CHANGED" in text
+              and "no filter in the source, STATUS = 1 in the service" in text,
+              "a layer that gained a filter is a break  <-- pinned defect")
+        check(run("--schema-only", *one)[0] == 0,
+              "--schema-only leaves the filter out")
+        sides[0]["Base/MapServer/0"]["definitionExpression"] = "STATUS  =\n1"
+        check(run(*one)[0] == 0, "white space in a filter is not a change")
+        del sides[0]["Base/MapServer/0"]["definitionExpression"]
+        check(run(*one)[0] == 0,
+              "a side that reports no filter property has not lost one")
+        check(normalize_layer({"viewDefinitionQuery": "A = 1"})["filter"]
+              == "A = 1", "a hosted view's own query counts as its filter")
+
+        sweep()
+        rows[1]["Base/MapServer/0"] = 97
+        check(run(*one)[0] == 0,
+              "three missing rows pass when nobody asked for a count")
+        code, text = run("--counts", *one)
+        check(code == 1 and "100 in the source, 97 in the service" in text,
+              "--counts fails them  <-- pinned defect")
+        check(run("--counts", "--count-tolerance", "3", *one)[0] == 0
+              and run("--counts", "--count-tolerance", "2.9", *one)[0] == 1,
+              "a tolerance is a percentage of the source, inclusive")
+        rows[1]["Base/MapServer/0"] = "x"
+        code, text = run("--counts", *one)
+        check(code == 2 and "returned no count" in text,
+              "a reply with no count is not a count of zero")
+        rows[1].clear()
+
+        folder = tempfile.mkdtemp(prefix="svcdrift-sweep-")
+        saved = os.path.join(folder, "base.json")
+        try:
+            check(run("--service", old + "/Base/MapServer/0", "--counts",
+                      "--out", saved, "--apply")[0] == 0,
+                  "a baseline can be saved with its count")
+            rows[1]["Base/MapServer/0"] = 0
+            code, text = run("--source", saved, "--counts", "--service",
+                             new + "/Base/MapServer/0")
+            check(code == 1 and "100 in the source, 0 in the service" in text,
+                  "and an emptied layer fails against it  <-- pinned defect")
+            run("--service", old + "/Base/MapServer/0", "--out", saved,
+                "--apply")
+            code, text = run("--source", saved, "--counts", "--service",
+                             new + "/Base/MapServer/0")
+            check(code == 2 and "holds no row count" in text,
+                  "a baseline with no count cannot answer --counts")
+        finally:
+            shutil.rmtree(folder)
+
+        original = sys.modules.get("arcpy")
+        sys.modules["arcpy"] = types.SimpleNamespace(
+            management=types.SimpleNamespace(
+                GetCount=lambda path: types.SimpleNamespace(
+                    getOutput=lambda index: "41")))
+        try:
+            check(source_count("C:/x.gdb/A", "dataset") == 41,
+                  "a feature class is counted through arcpy")
+        finally:
+            del sys.modules["arcpy"]
+            sys.modules.update({"arcpy": original} if original else {})
+
+        # ---- every layer of one service
+        base = {"tail": "/Base/MapServer"}
+        code, text = sweep(None, "--counts", "--probe", **base)
+        check(code == 0 and "5 service(s) and layer(s) compared, 5 with no "
+              "difference, 0 not compared" in text,
+              "two equal services match on every layer and table")
+
+        def thinner(side):
+            rows[1]["Base/MapServer/3"] = 40
+            side["Base/MapServer/0"]["fields"].append(
+                {"name": "OWNER", "type": "esriFieldTypeString"})
+        code, text = sweep(thinner, "--counts", "--probe", **base)
+        check(code == 1 and "100 in the source, 40 in the service" in text
+              and "FIELD_NOT_RETURNED" in text,
+              "--counts and --probe look at every layer of a sweep"
+              "  <-- pinned defect")
+
+        def lose(side):
+            del side["Base/MapServer"]["layers"][1]
+        code, text = sweep(lose, **base)
+        check(code == 1 and "LAYER_REMOVED" in text and "Roads" in text,
+              "a layer the service lost is a break  <-- pinned defect")
+
+        def shift(side):
+            side["Base/MapServer"]["layers"][0]["name"] = "Roads"
+            side["Base/MapServer"]["layers"][1]["name"] = "Parcels"
+        code, text = sweep(shift, **base)
+        check(code == 1 and text.count("LAYER_MOVED") == 2
+              and "Parcels is layer 1 in the service" in text,
+              "two layers that swapped ids are two breaks  <-- pinned defect")
+
+        def rename(side):
+            side["Base/MapServer"]["layers"][0]["name"] = "Lots"
+            side["Base/MapServer"]["layers"].append({"id": 7, "name": "New"})
+        code, text = sweep(rename, **base)
+        check(code == 0 and "LAYER_RENAMED" in text and "LAYER_ADDED" in text,
+              "a renamed layer and an added one are warnings")
+        check(sweep(rename, "--strict", **base)[0] == 1,
+              "and --strict fails on them")
+        check(pair_layers({0: "A", 1: "A"}, {0: "A", 1: "A"}) == ([0, 1], []),
+              "two layers with one name are paired by id")
+        check([d.kind for d in pair_layers({0: "A", 1: "A"},
+                                           {0: "X", 1: "A"})[1]]
+              == ["LAYER_RENAMED"],
+              "a layer that kept its id is not where its renamed twin went")
+        check([d.kind for d in pair_layers({0: "A"}, {1: "A"})[1]]
+              == ["LAYER_MOVED"],
+              "a layer under a new id is moved, not removed and added")
+
+        def raster(side):
+            side["Base/MapServer/1"] = {"id": 1, "type": "Raster Layer"}
+        code, text = sweep(raster, **base)
+        check(code == 1 and "LAYER_TYPE_CHANGED" in text,
+              "a feature layer that came back as a raster layer is a break")
+
+        def broken(side):
+            side["Base/MapServer/0"] = {"error": {"code": 500,
+                                                  "message": "no table"}}
+        code, text = sweep(broken, **base)
+        check(code == 2 and "Base/MapServer/0" in text
+              and "NOT COMPARED" in text and "VERDICT: INCOMPLETE" in text,
+              "a layer that cannot be read is not a match  <-- pinned defect")
+
+        def broken_and_lost(side):
+            broken(side)
+            side["Base/MapServer/3"]["fields"] = []
+        code, text = sweep(broken_and_lost, **base)
+        check(code == 1 and "NOT COMPARED" in text and "FIELD" in text,
+              "the layers after it are still compared, and a break wins"
+              "  <-- pinned defect")
+
+        def other(side):
+            side["Base/MapServer/0"] = {}
+        check(sweep(other, **base)[0] == 2,
+              "an empty reply is not a layer with no fields  <-- pinned defect")
+
+        def fieldless(side):
+            side["Base/MapServer/0"]["fields"] = None
+        check(sweep(fieldless, **base)[0] == 2,
+              "a feature layer that lists no fields could not be read")
+
+        # ---- every service of two sites
+        code, text = sweep(None, "--counts")
+        check(code == 0 and "8 service(s) and layer(s) compared" in text,
+              "two equal sites match, folders included")
+
+        def gone(side):
+            side["Water Works"]["services"] = []
+            side[""]["services"].append({"name": "Extra", "type": "MapServer"})
+        code, text = sweep(gone)
+        check(code == 1 and "SERVICE_REMOVED" in text
+              and "Water Works/Mains/FeatureServer" in text
+              and "SERVICE_ADDED" in text,
+              "a service the new site lacks is a break  <-- pinned defect")
+
+        def deep(side):
+            side["Water Works/Mains/FeatureServer/0"]["geometryType"] = \
+                "esriGeometryPolygon"
+        code, text = sweep(deep, "--json")
+        report = json.loads(text)
+        bad = [u for u in report["compared"] if u["differences"]]
+        check(code == 1 and report["exitCode"] == 1 and len(bad) == 1
+              and bad[0]["name"] == "Water Works/Mains/FeatureServer/0"
+              and bad[0]["differences"][0]["kind"] == "GEOMETRY_TYPE_CHANGED",
+              "--json names the one layer in the one folder that differs")
+
+        def locked(side):
+            del side["Water Works"]
+        code, text = sweep(locked)
+        check(code == 2 and "NOT COMPARED" in text
+              and "SERVICE_REMOVED" not in text,
+              "a folder that cannot be read is not a folder of lost services"
+              "  <-- pinned defect")
+
+        def empty(side):
+            side["Base/MapServer"] = {"x": 1}
+        code, text = sweep(empty)
+        check(code == 2 and "lists no layers" in text,
+              "a service that lists no layers was not compared")
+
+        def nameless(side):
+            side["Base/MapServer"]["layers"][0] = {"name": "Parcels"}
+        check(sweep(nameless)[0] == 2, "nor was one with a layer with no id")
+
+        def lost_site(side):
+            side[""] = {"error": {"code": 499, "message": "Token Required"}}
+        code, text = sweep(lambda side: side.update({"": {"folders": []}}))
+        check(code == 2 and "lists no services" in text,
+              "a page that lists no services is not a site with none")
+        code, text = sweep(lost_site)
+        check(code == 2 and "Token Required" in text,
+              "a site that cannot be read at all exits 2")
+        check(sweep_exit_code([]) == 2,
+              "a sweep that compared nothing is never a match")
+
+        # ---- flags that do not fit together
+        root = ["--source", old, "--service", new]
+        for argv, what in (
+                (["--all-layers", "--source", old + "/Base/MapServer",
+                  "--service", new], "a service against a site"),
+                (["--all-layers", "--service", new], "no --source"),
+                (["--all-layers", "--source", "base.json", "--service", new],
+                 "a snapshot"),
+                (["--all-layers", "--out", "x.json"] + root, "--out"),
+                (["--count-tolerance", "5"] + one, "a tolerance and no counts"),
+                (["--counts", "--count-tolerance", "nan"] + one,
+                 "a tolerance that is no number"),
+                (["--counts", "--probe", "--service", new], "nothing to count "
+                 "against")):
+            check(run(*argv)[0] == 64, "%s is a usage error" % what)
+    finally:
+        os.environ.update((k, v) for k, v in kept.items() if v is not None)
+        for server in servers:
+            server.shutdown()
+            server.server_close()
 
 
 def summary_lines(total, failed):
@@ -5338,12 +5953,23 @@ def _parse(argv):
     ap.add_argument("--probe", action="store_true",
                     help="also query one row and report advertised fields the "
                          "data does not carry")
+    ap.add_argument("--counts", action="store_true",
+                    help="also compare how many rows each side returns, and "
+                         "save the count with --out")
+    ap.add_argument("--count-tolerance", dest="count_tolerance", type=float,
+                    default=0.0, metavar="PERCENT",
+                    help="let the counts differ by up to this percentage of "
+                         "the source count (default 0)")
+    ap.add_argument("--all-layers", dest="all_layers", action="store_true",
+                    help="compare every layer. --service and --source are "
+                         "then two services, or two services directories such "
+                         "as https://host/server/rest/services")
     ap.add_argument("--strict", action="store_true",
                     help="fail on a warning as well as on a break")
     ap.add_argument("--schema-only", dest="schema_only", action="store_true",
                     help="compare the fields and the layer properties only, "
-                         "and leave the renderer, the labels and the "
-                         "visibility range out, as version 1.0 did")
+                         "and leave the renderer, the labels, the filter and "
+                         "the visibility range out, as version 1.0 did")
     ap.add_argument("--json", action="store_true",
                     help="write the report as json on stdout instead of text")
     ap.add_argument("--apply", action="store_true",
@@ -5402,6 +6028,25 @@ def main(argv=None):
               % MAX_TIMEOUT, file=sys.stderr)
         return 64
 
+    if not 0 <= args.count_tolerance <= 100 or (
+            args.count_tolerance and not args.counts):
+        print("error: --count-tolerance needs --counts and a percentage from "
+              "0 to 100.", file=sys.stderr)
+        return 64
+    if args.counts and not args.source and not args.out:
+        print("error: --counts needs --source to compare with, or --out to "
+              "save the count in.", file=sys.stderr)
+        return 64
+    if args.all_layers:
+        layered = [clean_url(u).endswith(LAYERED) if is_http_url(u) else None
+                   for u in (args.service, args.source)]
+        if None in layered or layered[0] != layered[1] or args.out:
+            print("error: --all-layers needs --service and --source to be two "
+                  "service urls that end in MapServer or FeatureServer, or "
+                  "two services directory urls, and takes no --out.",
+                  file=sys.stderr)
+            return 64
+
     token = args.token or os.environ.get(TOKEN_ENV) or None
     source_token = args.source_token or os.environ.get(SOURCE_TOKEN_ENV) \
         or (token if same_host(args.service, args.source) else None)
@@ -5410,16 +6055,43 @@ def main(argv=None):
     service_label = redact(args.service, token, source_token)
     source_label = redact(args.source or "", token, source_token)
     symbology = not args.schema_only
+    if args.all_layers:
+        options = {"token": token, "source_token": source_token,
+                   "timeout": args.timeout, "symbology": symbology,
+                   "counts": args.counts, "tolerance": args.count_tolerance,
+                   "probe": args.probe}
+        try:
+            left, right = clean_url(args.source), clean_url(args.service)
+            units = (sweep_service("/".join(right.split("/")[-2:]), left,
+                                   right, options) if layered[0]
+                     else sweep_site(left, right, options))
+        except (RuntimeError, ValueError) as exc:
+            print("error: %s" % redact(exc, token, source_token),
+                  file=sys.stderr)
+            return 2
+        text = (json.dumps(sweep_report(units, source_label, service_label,
+                                        args.strict), indent=2, sort_keys=True)
+                if args.json else "\n".join(describe_sweep(
+                    units, source_label, service_label, args.strict)))
+        print(redact(text, token, source_token))
+        return sweep_exit_code(units, args.strict)
     source = None
     probed = None
+    count = None
     diffs = []
     try:
         published = read_service(args.service, token, args.timeout)
         service = normalize_layer(published, service_label, symbology)
+        if args.counts:
+            count = read_count(args.service, token, args.timeout)
         if args.source:
-            read, _kind = read_source(args.source, source_token, args.timeout)
+            read, kind = read_source(args.source, source_token, args.timeout)
             source = normalize_layer(read, source_label, symbology)
             diffs.extend(diff_layers(source, service, symbology))
+            if args.counts:
+                diffs.extend(diff_count(
+                    source_count(args.source.strip(), kind, source_token,
+                                 args.timeout), count, args.count_tolerance))
         if args.probe:
             features = query_one(args.service, token, args.timeout)
             probed = len(features)
@@ -5457,7 +6129,8 @@ def main(argv=None):
         else:
             try:
                 path = write_snapshot(snapshot_document(published,
-                                                        args.service),
+                                                        args.service,
+                                                        count=count),
                                       args.out)
             except RuntimeError as exc:
                 print("error: %s" % exc, file=sys.stderr)

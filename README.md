@@ -105,7 +105,7 @@ PASS  a unique prefix of --apply is refused, so a short flag cannot turn on the 
 PASS  argparse's own usage error exits 64 as documented, not the 2 that means a side could not be read  <-- pinned defect
 ...
 --------------------------------------------------------------------
-858 assertions, 0 failed
+902 assertions, 0 failed
 ```
 
 ## Requirements
@@ -117,7 +117,7 @@ Python 3.9 or newer. Nothing to install and no third-party package.
 `--self-test` all run on a plain `python3` with no geodatabase on the machine at all. The `arcpy`
 import lives inside one function, and the self-test asserts that.
 
-The same 858 assertions pass on Windows (Python 3.13), on Ubuntu (Python 3.12), on ArcGIS Pro's
+The same 902 assertions pass on Windows (Python 3.13), on Ubuntu (Python 3.12), on ArcGIS Pro's
 Python (3.13) and on Python 3.9.
 
 ```
@@ -146,6 +146,9 @@ python svcdrift.py --service .../Parcels/FeatureServer/0 --source .../Staging/Fe
 python svcdrift.py --service .../Parcels/FeatureServer/0 --probe
 python svcdrift.py --service .../Parcels/FeatureServer/0 --source baseline.json --json
 python svcdrift.py --service .../Parcels/FeatureServer/0 --source baseline.json --schema-only
+python svcdrift.py --service .../Parcels/FeatureServer/0 --source baseline.json --counts
+python svcdrift.py --service .../Parcels/FeatureServer --source .../Staging/FeatureServer --all-layers
+python svcdrift.py --service NEW/rest/services --source OLD/rest/services --all-layers --counts
 ```
 
 | Flag | Default | What it does |
@@ -155,8 +158,11 @@ python svcdrift.py --service .../Parcels/FeatureServer/0 --source baseline.json 
 | `--token` | none | A portal token for the `--service` host. Env: `SVCDRIFT_TOKEN` |
 | `--source-token` | none | A token for a `--source` service. Env: `SVCDRIFT_SOURCE_TOKEN` |
 | `--probe` | off | Also query one row and report advertised fields the data does not carry. |
+| `--counts` | off | Also compare how many rows each side returns. With `--out`, save the count in the baseline. |
+| `--count-tolerance` | `0` | Let the counts differ by up to this percentage of the source count. |
+| `--all-layers` | off | Compare every layer of two services, or every service of two services directories. |
 | `--strict` | off | Fail on a warning as well as on a break. |
-| `--schema-only` | off | Compare fields and layer properties only. Leave out the renderer, the labels and the visibility range, as version 1.0 did. |
+| `--schema-only` | off | Compare fields and layer properties only. Leave out the renderer, the labels, the filter and the visibility range, as version 1.0 did. |
 | `--json` | off | Write the report as JSON on stdout instead of text. |
 | `--out` | none | File to write the service's layer definition to, as tomorrow's baseline. |
 | `--apply` | off | Write the `--out` file. Without it nothing is written. |
@@ -277,6 +283,36 @@ renderer is matched by range. It has no opinion about which difference moves a f
 and which moves a label. You can teach it with exclude paths and custom operators. This file is
 what that teaching looks like.
 
+## Every layer of two sites
+
+A site that was rebuilt or migrated can lose a layer, and no comparison of the layers that are left
+finds it. `--all-layers` starts from what the source lists. Two restfake sites, where the second
+has one layer fewer and 100 rows fewer:
+
+```
+$ python svcdrift.py --source http://127.0.0.1:8873/rest/services \
+      --service http://127.0.0.1:8874/rest/services --all-layers --counts
+svcdrift: source -> service, all layers
+  source:  http://127.0.0.1:8873/rest/services
+  service: http://127.0.0.1:8874/rest/services
+--------------------------------------------------------------------
+Basemap/MapServer
+  BREAK    LAYER_REMOVED            layer 2            Basemap Layer 2 in the source, absent from the service
+Basemap/MapServer/0
+  BREAK    COUNT_CHANGED            rows               2500 in the source, 2400 in the service
+...
+--------------------------------------------------------------------
+6 service(s) and layer(s) compared, 0 with no difference, 0 not compared
+6 break(s), 0 warning(s)
+VERDICT: BREAK
+```
+
+Services are paired by folder, name and type, and layers by id. A layer whose name is now under
+another id is a break, because a client asks for an id. Map and feature services are compared layer
+by layer. Any other type is only checked for being there. A layer, a service or a folder that
+cannot be read is `NOT COMPARED`, the sweep goes on, and the run exits 2 unless a break already
+makes it 1.
+
 ## What it checks
 
 Field by field:
@@ -298,6 +334,11 @@ And what the layer is, rather than what it holds: `geometryType` and `spatialRef
 because every client that draws the layer stops. A lost capability, such as `Create` disappearing
 from an editable layer, is a break. `maxRecordCount` and a subtype code added are warnings. Subtypes
 removed is a break, because the editing templates go with them.
+
+A filter that changed (`definitionExpression`, or `viewDefinitionQuery` on a hosted view) is a break,
+because the two sides return different rows. With `--counts`, a row count that differs by more than
+the tolerance is a break. With `--all-layers`, a service or a layer that is missing, moved to
+another id or changed its type is a break, and one that was added or renamed is a warning.
 
 With `--probe`, a field the definition advertises and the data does not return is a break, and a
 field the data returns and the definition does not list is a warning.
@@ -423,7 +464,7 @@ or fails on nothing.
 |---|---|
 | 0 | No breaking difference. Warnings may have been printed. |
 | 1 | At least one break, or any difference at all under `--strict`. |
-| 2 | A side could not be read: the service was unreachable, the snapshot was not json, `arcpy` was not there. Also a `--out` file that could not be written. |
+| 2 | A side could not be read, or part of an `--all-layers` sweep could not: the service was unreachable, the snapshot was not json, `arcpy` was not there. Also a `--out` file that could not be written. |
 | 64 | Usage error, including a flag `argparse` refuses. |
 
 Exit code 2 is deliberately not 1. A service that did not answer is not a service that matched, and
@@ -431,10 +472,17 @@ a nightly job has to be able to tell those apart.
 
 ## Limits
 
-- One layer per run. A service with twelve layers takes twelve runs, one per layer id. Pointing
-  `--service` at the service root is a refusal that names a layer id to use, not a guess.
-- Definitions only. Nothing here compares values, counts rows or checks geometry. A service holding
-  the right fields, the right renderer and yesterday's data passes.
+- One layer per run without `--all-layers`. Pointing `--service` at the service root is then a
+  refusal that names a layer id to use, not a guess.
+- Nothing here compares values or checks geometry. A service with the right fields, the right
+  renderer, the right number of rows and yesterday's values passes. Without `--counts`, so does one
+  with no rows.
+- A filter is compared only when both sides report one, as text after white space is folded. Two
+  spellings of one condition are a break. A side that leaves the property out is not reported.
+- `--all-layers` has no way to leave a service out, so a difference you accept fails every run. It
+  reads a layer at a time, and a large site takes thousands of requests.
+- Folders, tables, group layers and raster layers were tested against the self-test's stub, not
+  against a real server. The count of a feature class through `arcpy` was tested with a stand-in.
 - `--probe` reads one row. It finds fields the data never carries. It cannot find a field that is
   null in the row it happened to read, and it says nothing at all about a layer that returned no
   rows, which the report states rather than passing quietly.
